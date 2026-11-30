@@ -1,0 +1,32 @@
+--- a/src/lib/tinyio/posix.zig
++++ b/src/lib/tinyio/posix.zig
+@@ -14,6 +14,11 @@
+ const fstat_sym = if (posix.lfs64_abi) posix.system.fstat64 else posix.system.fstat;
+ const fstatat_sym = if (posix.lfs64_abi) posix.system.fstatat64 else posix.system.fstatat;
+ const lseek_sym = if (posix.lfs64_abi) posix.system.lseek64 else posix.system.lseek;
++
++fn seek(fd: posix.fd_t, offset: i64, whence: usize) usize {
++    if (comptime builtin.link_libc) return @bitCast(std.c.lseek(fd, offset, @intCast(whence)));
++    return lseek_sym(fd, offset, whence);
++}
+ const preadv_sym = if (posix.lfs64_abi) posix.system.preadv64 else posix.system.preadv;
+ 
+ const have_preadv = switch (builtin.target.os.tag) {
+@@ -261,7 +266,7 @@
+ 
+ pub fn fileSeekBy(_: ?*anyopaque, file: File, offset: i64) File.SeekError!void {
+     while (true) {
+-        const rc = lseek_sym(file.handle, offset, posix.SEEK.CUR);
++        const rc = seek(file.handle, offset, posix.SEEK.CUR);
+         switch (posix.errno(rc)) {
+             .SUCCESS => return,
+             .INTR => continue,
+@@ -276,7 +281,7 @@
+ 
+ pub fn fileSeekTo(_: ?*anyopaque, file: File, offset: u64) File.SeekError!void {
+     while (true) {
+-        const rc = lseek_sym(file.handle, @bitCast(offset), posix.SEEK.SET);
++        const rc = seek(file.handle, @bitCast(offset), posix.SEEK.SET);
+         switch (posix.errno(rc)) {
+             .SUCCESS => return,
+             .INTR => continue,
