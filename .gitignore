@@ -2,3 +2,8 @@
 result
 result-*
 /.direnv/
+
+# Zig
+/.zig-cache/
+/zig-out/
+/zig-pkg/

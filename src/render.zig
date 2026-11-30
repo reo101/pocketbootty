@@ -1,0 +1,205 @@
+//! Draw a ghostty render state into a grayscale framebuffer.
+
+const std = @import("std");
+const ghostty = @import("ghostty-vt");
+const font = @import("font.zig");
+
+pub const FrameBuffer = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+
+    pub fn init(gpa: std.mem.Allocator, width: u32, height: u32) !FrameBuffer {
+        const pixel_count = @as(usize, width) * @as(usize, height);
+        const pixels = try gpa.alloc(u8, pixel_count);
+        return .{ .width = width, .height = height, .pixels = pixels };
+    }
+
+    pub fn deinit(self: *FrameBuffer, gpa: std.mem.Allocator) void {
+        gpa.free(self.pixels);
+    }
+
+    pub fn clear(self: *FrameBuffer, value: u8) void {
+        @memset(self.pixels, value);
+    }
+
+    pub fn setPixel(self: *FrameBuffer, x: u32, y: u32, value: u8) void {
+        self.pixels[@as(usize, y) * @as(usize, self.width) + @as(usize, x)] = value;
+    }
+};
+
+pub const Renderer = struct {
+    state: ghostty.RenderState = .empty,
+    scale: u32 = 3,
+    invert: bool = false,
+
+    pub fn update(
+        self: *Renderer,
+        gpa: std.mem.Allocator,
+        terminal: *ghostty.Terminal,
+    ) !void {
+        try self.state.update(gpa, terminal);
+    }
+
+    pub fn deinit(self: *Renderer, gpa: std.mem.Allocator) void {
+        self.state.deinit(gpa);
+    }
+
+    pub fn draw(self: *Renderer, framebuffer: *FrameBuffer) void {
+        const cell_width = font.glyph_width * self.scale;
+        const cell_height = font.glyph_height * self.scale;
+        framebuffer.clear(self.shade(self.state.colors.background));
+
+        const range = self.state.rowDataRange();
+        for (range.start..range.end) |row_index| {
+            const viewport_y = self.state.viewportY(row_index);
+            if (viewport_y < 0) continue;
+            const row = self.state.row_data.get(row_index);
+            var cells = row.cells;
+            for (0..self.state.cols) |column| {
+                const cell = cells.get(column);
+                if (cell.raw.wide == .spacer_tail) continue;
+                const x = @as(u32, @intCast(column)) * cell_width;
+                const y = @as(u32, @intCast(viewport_y)) * cell_height;
+                self.drawCell(framebuffer, cell, x, y, cell_width, cell_height);
+            }
+        }
+
+        if (self.state.cursor.visible) {
+            if (self.state.cursor.viewport) |viewport| {
+                const x = @as(u32, @intCast(viewport.x)) * cell_width;
+                const y = @as(u32, @intCast(viewport.y)) * cell_height;
+                fillRectangle(framebuffer, x, y, cell_width, 2, 0);
+            }
+        }
+
+        self.state.clean();
+    }
+
+    fn drawCell(
+        self: *Renderer,
+        framebuffer: *FrameBuffer,
+        cell: ghostty.RenderState.Cell,
+        x: u32,
+        y: u32,
+        cell_width: u32,
+        cell_height: u32,
+    ) void {
+        var style = cell.style;
+        if (!cell.raw.hasStyling()) {
+            style = std.mem.zeroes(@TypeOf(style));
+        }
+
+        var background = style.bg(&cell.raw, &self.state.colors.palette) orelse
+            self.state.colors.background;
+        var foreground = style.fg(.{
+            .default = self.state.colors.foreground,
+            .palette = &self.state.colors.palette,
+        });
+        if (style.flags.inverse) {
+            const temporary = background;
+            background = foreground;
+            foreground = temporary;
+        }
+        if (style.flags.invisible) {
+            foreground = background;
+        }
+
+        fillRectangle(framebuffer, x, y, cell_width, cell_height, self.shade(background));
+
+        if (cell.raw.hasText()) {
+            drawGlyph(
+                framebuffer,
+                x,
+                y,
+                self.scale,
+                font.glyph(cell.raw.codepoint()),
+                self.shade(foreground),
+                style.flags.bold,
+            );
+        }
+
+        if (style.flags.strikethrough) {
+            const strike_y = y + cell_height -| @divFloor(cell_height, 2);
+            fillRectangle(framebuffer, x, strike_y, cell_width, 1, self.shade(foreground));
+        }
+
+        if (style.flags.underline != .none) {
+            const underline_y = y + cell_height -| 1;
+            fillRectangle(framebuffer, x, underline_y, cell_width, 1, self.shade(foreground));
+        }
+    }
+
+    fn shade(self: *Renderer, rgb: ghostty.color.RGB) u8 {
+        const value = grayscale(rgb);
+        return if (self.invert) 255 - value else value;
+    }
+};
+
+fn grayscale(rgb: ghostty.color.RGB) u8 {
+    const red: u32 = rgb.r;
+    const green: u32 = rgb.g;
+    const blue: u32 = rgb.b;
+    return @intCast(@divFloor(red * 299 + green * 587 + blue * 114, 1000));
+}
+
+fn fillRectangle(
+    framebuffer: *FrameBuffer,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    value: u8,
+) void {
+    var row: u32 = 0;
+    while (row < height) : (row += 1) {
+        const pixel_y = y + row;
+        if (pixel_y >= framebuffer.height) break;
+        var column: u32 = 0;
+        while (column < width) : (column += 1) {
+            const pixel_x = x + column;
+            if (pixel_x >= framebuffer.width) break;
+            framebuffer.setPixel(pixel_x, pixel_y, value);
+        }
+    }
+}
+
+fn drawGlyph(
+    framebuffer: *FrameBuffer,
+    x: u32,
+    y: u32,
+    scale: u32,
+    bitmap: [8]u8,
+    value: u8,
+    bold: bool,
+) void {
+    const copies: u32 = if (bold) 2 else 1;
+    for (0..copies) |copy| {
+        const offset: u32 = @intCast(copy);
+        for (0..font.glyph_height) |row| {
+            const bits = bitmap[row];
+            for (0..font.glyph_width) |column| {
+                const mask = @as(u8, 1) << @as(u3, @intCast(column));
+                if ((bits & mask) == 0) continue;
+                const pixel_x = x + @as(u32, @intCast(column)) * scale + offset;
+                const pixel_y = y + @as(u32, @intCast(row)) * scale;
+                fillRectangle(framebuffer, pixel_x, pixel_y, scale, scale, value);
+            }
+        }
+    }
+}
+
+test "framebuffer writes and clears" {
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer std.debug.assert(gpa.deinit() == 0);
+    const allocator = gpa.allocator();
+
+    var framebuffer = try FrameBuffer.init(allocator, 4, 3);
+    defer framebuffer.deinit(allocator);
+
+    framebuffer.clear(7);
+    try std.testing.expectEqual(@as(u8, 7), framebuffer.pixels[0]);
+
+    framebuffer.setPixel(1, 2, 9);
+    try std.testing.expectEqual(@as(u8, 9), framebuffer.pixels[2 * 4 + 1]);
+}

@@ -1,0 +1,18 @@
+.{
+    .name = .pocketbootty,
+    .version = "0.0.0",
+    .fingerprint = 0xf410c3f61c578e31,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/176823e54b714135e1a96b8e53aaff072ba9f772.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC6OFsAVh461VmIYQhL8uc7dhrsET-PtAFVXbG5lC",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
