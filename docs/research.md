@@ -2,6 +2,12 @@
 
 Date: 2026-12-01. Target: PocketBook PB 632 (Touch HD 3).
 
+Physical-device findings: see [device.md](device.md). In particular, the native
+firmware uses the soft-float ABI, its framebuffer reports RGB332 fields,
+and the memory dimensions are landscape. The static hard-float musl probe
+ran successfully, but the full terminal has not run on hardware yet.
+The questions in [questions.md](questions.md) replace the original list.
+
 ## libghostty-vt
 
 - libghostty-vt is a portable C library for terminal emulation. The latest
