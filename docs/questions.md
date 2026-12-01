@@ -1,93 +1,56 @@
-# Questions for the device owner
+# Remaining questions
 
-These questions are grouped. Short answers are enough. Run the device
-commands over SSH when the terminal is ready.
+The physical-device results are in [device.md](device.md). CPU, RAM, libc,
+framebuffer layout, touch ranges, shells, fonts, and writable paths were
+checked over SSH. Do not ask the owner to collect those again.
 
-## Hardware and firmware
+## Owner choices
 
-1. What is the exact PB 632 firmware version? What does `uname -a` print?
-2. What does `/proc/cpuinfo` print? Is the userland armv7 hard-float or
-   soft-float?
-3. What does `free -m` print? How much RAM is free with the reader open?
-4. What does `ldd --version` print? Which libc and version does the
-   firmware use?
-5. What is `/sys/class/graphics/fb0/name`? What do `fbset -i` or the
-   `FBIOGET_VSCREENINFO` values show: bpp, line_length, smem_len,
-   xres/yres, rotate?
-6. Which e-ink controller and refresh ioctls does the firmware use? Is
-   there a `libinkview.so`, and which version and path?
-7. Which `/dev/input/event*` devices exist? What are their names and
-   capabilities? Does touch use `ABS_MT_*` or `ABS_X/Y`?
-8. How is root access set up? Is SSH always available? Is there a
-   recovery path if the terminal hangs the UI?
-9. Which shells exist: `/bin/sh`, `bash`, `ash`, `hush`? Which one should
-   the terminal start?
+1. What are the main workloads: local shell commands, SSH to another machine,
+   `tmux`, `vim`, or something else? Which languages need readable glyphs?
+2. Do you prefer portrait or landscape? Prefer large text or more columns?
+   The system has Liberation Mono in regular, bold, italic, and bold italic.
+3. For text entry, use the native PocketBook keyboard, a custom keyboard, or
+   both? Proposed start: native text entry plus an always-available strip for
+   Ctrl, Alt, Esc, Tab, and arrows.
+4. What should the page-turn, Home, and Back buttons do? Proposed start:
+   page-turn buttons scroll history, Home opens a terminal menu, and Back
+   dismisses the keyboard or menu before asking to close the terminal.
+5. Which features matter first: selection/copy/paste, search, mouse reporting,
+   tabs, or graphics? Proposed start: one shell and scrollback, then selection
+   and search. Do not enable terminal-driven clipboard access by default.
+6. Should the shell run as `sreader` or root? SSH currently runs as root, but
+   the stock reader apps run as `sreader`. Use `/bin/sh` unless you prefer a
+   different shell. Do not assume that `HOME` is `/root`.
+7. Can a long power-button hold recover the device if a test app hangs?
+   What firmware version appears in Settings / About? The exact firmware
+   release was not established from the files checked over SSH.
+8. Which license should this project use? MIT would match Ghostty's license.
 
-## Display and refresh
+## Working defaults
 
-10. Should the terminal write to `/dev/fb0` directly, or use inkview for
-    the screen and refresh? Direct is simpler and portable; inkview gives
-    better e-ink behavior.
-11. Which refresh policy do you want: full refresh on every frame,
-    partial refresh on dirty rows, refresh on a timer, or refresh after
-    output stops? How much ghosting is acceptable?
-12. Do you want a light theme by default (black text on white), and how
-    many gray levels should colors map to?
-13. Should the terminal invert colors, dither, or use a fixed palette?
-14. Should the terminal use the frontlight or ambient light sensor?
+These are reversible starting choices, not questions that block development.
 
-## Font and text
+- Target PB632 first. Keep hardware access behind a small backend interface.
+- Provide Nix and plain Zig build paths. Pin compiler and Ghostty revisions.
+- Use static musl for the standalone backend. Match the native soft-float ABI
+  if a separate InkView frontend is needed.
+- Start from the application launcher and allow an SSH diagnostic mode.
+- Use a light theme, no blinking cursor, bounded scrollback, and batched dirty
+  updates. Tune refresh modes after a visible device test.
+- Keep frontlight and Wi-Fi under the firmware's control.
+- Handle app foreground/background and suspend/resume without changing the
+  firmware power settings.
+- Do not require Kitty graphics or session recording for the first version.
 
-15. Use a PocketBook system font, embed a TTF, or keep a bitmap font?
-    Which font path or font file do you prefer?
-16. What text size and column count do you want? Monospace only?
-17. Which character sets must work: Latin, Cyrillic, Greek, CJK, box
-    drawing, emoji? Which Unicode coverage is required?
-18. Do you need bold, italic, underline, strikethrough, and wide
-    characters? How should they look on e-ink?
+## Engineering work, not owner questions
 
-## Input
-
-19. Which hardware buttons exist, and what should they do: page turn,
-    menu, back, power, home?
-20. Which touch gestures should the terminal support: tap, swipe, long
-    press, two-finger scroll, pinch?
-21. Should the terminal use the PocketBook on-screen keyboard, or draw
-    its own? Do you need Ctrl, Alt, Esc, Tab, and arrow keys on screen?
-22. Do you need text selection, copy, and paste? Which clipboard should
-    it use?
-23. Do you need mouse reporting for programs such as `vim`, `tmux`, or
-    `htop`?
-
-## Session and UI
-
-24. Single shell, tabs, or splits? How much scrollback?
-25. Should the terminal start from the PocketBook UI, from SSH, or both?
-    How should it exit and restore the reader UI?
-26. Should it take over the whole screen, or leave a status bar with
-    battery, Wi-Fi, time, and keys?
-27. Which environment should the shell get: `TERM`, `HOME`, `PATH`,
-    locale, `SHELL`? Should it be a login shell?
-28. Do you need search, copy mode, hyperlinks, or session recording?
-29. Should the terminal handle suspend and resume, power management, and
-    Wi-Fi status?
-
-## Build and scope
-
-30. Nix-only build or plain Zig build? Should the repo pin ghostty 1.0.2
-    or 1.0.3-dev?
-31. Accept the TinyIo arm32 patch, or wait for an upstream fix?
-32. Use the stable C ABI, or the Zig module API with a pinned ghostty
-    commit?
-33. Cross target: `arm-linux-musleabihf` (static musl) or the firmware
-    glibc? Static musl is simpler and avoids libc version problems.
-34. Which libghostty-vt features do you want: Kitty graphics, mouse
-    reporting, hyperlinks, OSC 52, notifications, progress, semantic
-    prompts, search, selection?
-35. Which license should the project use? Ghostty is MIT. The font is
-    public domain. inkview is proprietary.
-36. Can we install and run a test binary on the device? Where:
-    `/mnt/ext1`, `/tmp`, or `/usr/bin`? Is the root filesystem writable?
-37. Do you want a status bar, a menu, or a minimal full-screen terminal?
-38. Should the terminal support multiple PocketBook models later, or
-    only the PB 632?
+- Establish the B288 refresh ioctl ABI and waveform modes.
+- Verify how the reported RGB332 framebuffer fields map to grayscale pixels.
+- Calibrate the portrait display/touch transform.
+- Capture physical button events during a short interactive test.
+- Resolve InkView lifecycle integration and cleanup on exit.
+- Verify the full libghostty terminal on the device. Only the small read-only
+  Zig probe has run on hardware so far.
+- Replace the temporary legacy SSH-client workaround with a maintained path.
+  Public-key authentication has not been tested or diagnosed.
