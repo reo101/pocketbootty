@@ -1,22 +1,23 @@
-//! pocketbootty: a terminal skeleton for PocketBook, built on libghostty-vt.
+//! pocketbootty: a terminal for PocketBook PB 632, built on libghostty-vt.
 
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const truetype = @import("truetype.zig");
 const render = @import("render.zig");
 const ppm = @import("ppm.zig");
 const pty = @import("pty.zig");
 
-const default_width: u32 = 1072;
-const default_height: u32 = 1448;
-const default_scale: u32 = 3;
+const portrait_width: u32 = 1072;
+const portrait_height: u32 = 1448;
 
 const demo_script =
-    "\x1b[1;32mHello\x1b[0m, PocketBook!\r\n" ++
-    "\x1b[4munderlined\x1b[0m text\r\n" ++
-    "\x1b[7minverse\x1b[0m text\r\n" ++
-    "ASCII only for the 8x8 font.\r\n" ++
+    "\x1b[1mBold\x1b[0m  \x1b[3mItalic\x1b[0m  \x1b[1;3mBold Italic\x1b[0m  Regular\r\n" ++
+    "\x1b[4mUnderlined\x1b[0m  \x1b[9mStrikethrough\x1b[0m  \x1b[7mInverse\x1b[0m  \x1b[2mFaint\x1b[0m\r\n" ++
+    "┌───────────────────────────────┐\r\n" ++
+    "│ PocketBook PB 632 · TrueType  │\r\n" ++
+    "└───────────────────────────────┘\r\n" ++
     "The quick brown fox jumps over the lazy dog.\r\n" ++
-    "0123456789\r\n";
+    "0123456789  ~`!@#$%^&*()_+-=[]{}|;:'\",.<>?/\r\n";
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -39,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, command, "info")) {
-        try std.Io.File.stdout().writeStreamingAll(io, "pocketbootty skeleton\n");
+        try std.Io.File.stdout().writeStreamingAll(io, "pocketbootty (libghostty-vt + stb_truetype)\n");
         return;
     }
     try printUsage(io);
@@ -47,81 +48,116 @@ pub fn main(init: std.process.Init) !void {
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\pocketbootty - a terminal skeleton for PocketBook
+        \\pocketbootty - a terminal for PocketBook PB 632
         \\usage: pocketbootty <command> [options]
         \\  demo    render a scripted VT stream to a PPM file
         \\  run     run a command in a pty and render the final screen
         \\  info    print build information
+        \\options:
+        \\  --width <px>       frame width (default 1072)
+        \\  --height <px>      frame height (default 1448)
+        \\  --landscape        swap width and height (1448x1072)
+        \\  --font-size <px>   TrueType pixel height (8..96, default 24)
+        \\  --font-dir <path>  directory with LiberationMono-*.ttf
+        \\  --dark             use dark background instead of e-ink light
+        \\  --out <path>       output PPM path (default frame.ppm)
+        \\  --command <cmd>    shell command for run (default sh)
         \\
     );
 }
 
-const DemoOptions = struct {
-    width: u32 = default_width,
-    height: u32 = default_height,
-    scale: u32 = default_scale,
-    invert: bool = false,
+const RenderOptions = struct {
+    width: u32 = portrait_width,
+    height: u32 = portrait_height,
+    font_size: u32 = truetype.pixel_height_default,
+    font_directory: ?[]const u8 = null,
+    invert: bool = true,
     output: []const u8 = "frame.ppm",
+    command: []const u8 = "sh",
 };
 
-fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) !void {
-    var options = DemoOptions{};
-    try parseDemoOptions(arguments, &options);
+fn loadFonts(
+    fonts: *truetype.FontFamily,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    options: *const RenderOptions,
+) !void {
+    if (options.font_directory) |directory_path| {
+        try fonts.initFromDirectory(io, gpa, directory_path, options.font_size);
+    } else {
+        try fonts.initDefault(io, gpa, options.font_size);
+    }
+}
 
-    const cell_width = 8 * options.scale;
-    const cell_height = 8 * options.scale;
-    const columns = @as(u16, @intCast(@divFloor(options.width, cell_width)));
-    const rows = @as(u16, @intCast(@divFloor(options.height, cell_height)));
-    if (columns == 0 or rows == 0) {
+fn computeGrid(
+    width: u32,
+    height: u32,
+    cell_width: u32,
+    cell_height: u32,
+) !struct { columns: u16, rows: u16 } {
+    std.debug.assert(cell_width > 0);
+    std.debug.assert(cell_height > 0);
+
+    const columns_raw = @divFloor(width, cell_width);
+    const rows_raw = @divFloor(height, cell_height);
+    if (columns_raw == 0 or rows_raw == 0) {
         return error.InvalidSize;
     }
+    return .{
+        .columns = @intCast(columns_raw),
+        .rows = @intCast(rows_raw),
+    };
+}
+
+fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) !void {
+    var options = RenderOptions{};
+    try parseOptions(arguments, &options, false);
+
+    var fonts: truetype.FontFamily = undefined;
+    try loadFonts(&fonts, io, gpa, &options);
+    defer fonts.deinit(gpa);
+
+    const grid = try computeGrid(options.width, options.height, fonts.cell_width, fonts.cell_height);
 
     var session: terminal.Terminal = undefined;
-    try session.init(io, gpa, columns, rows);
+    try session.init(io, gpa, grid.columns, grid.rows);
     defer session.deinit(gpa);
     session.write(demo_script);
 
-    var renderer: render.Renderer = .{
-        .scale = options.scale,
-        .invert = options.invert,
-    };
+    var renderer = render.Renderer.init(&fonts, options.invert);
     defer renderer.deinit(gpa);
     try renderer.update(gpa, &session.handle);
 
     var framebuffer = try render.FrameBuffer.init(gpa, options.width, options.height);
     defer framebuffer.deinit(gpa);
-    renderer.draw(&framebuffer);
+    try renderer.draw(gpa, &framebuffer);
     try ppm.write(io, gpa, options.output, &framebuffer);
 
-    try printFrameSummary(io, options.output, options.width, options.height, columns, rows);
+    try printFrameSummary(
+        io,
+        options.output,
+        options.width,
+        options.height,
+        grid.columns,
+        grid.rows,
+    );
 }
 
-const RunOptions = struct {
-    command: []const u8 = "sh",
-    width: u32 = default_width,
-    height: u32 = default_height,
-    scale: u32 = default_scale,
-    invert: bool = false,
-    output: []const u8 = "frame.ppm",
-};
-
 fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) !void {
-    var options = RunOptions{};
-    try parseRunOptions(arguments, &options);
+    var options = RenderOptions{};
+    try parseOptions(arguments, &options, true);
 
-    const cell_width = 8 * options.scale;
-    const cell_height = 8 * options.scale;
-    const columns = @as(u16, @intCast(@divFloor(options.width, cell_width)));
-    const rows = @as(u16, @intCast(@divFloor(options.height, cell_height)));
-    if (columns == 0 or rows == 0) {
-        return error.InvalidSize;
-    }
+    var fonts: truetype.FontFamily = undefined;
+    try loadFonts(&fonts, io, gpa, &options);
+    defer fonts.deinit(gpa);
+
+    const grid = try computeGrid(options.width, options.height, fonts.cell_width, fonts.cell_height);
 
     var session: terminal.Terminal = undefined;
-    try session.init(io, gpa, columns, rows);
+    try session.init(io, gpa, grid.columns, grid.rows);
     defer session.deinit(gpa);
 
-    var child = try pty.Pty.spawn(gpa, options.command, columns, rows);
+    var child = try pty.Pty.spawn(gpa, options.command, grid.columns, grid.rows);
     defer child.deinit();
 
     var buffer: [4096]u8 = undefined;
@@ -145,25 +181,31 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
     }
 
     std.log.info("child exited with status {d}", .{child.status});
-    while (true) {
+    var drain_iterations: u32 = 0;
+    const drain_iterations_max: u32 = 1024;
+    while (drain_iterations < drain_iterations_max) : (drain_iterations += 1) {
         const count = try child.read(&buffer);
         if (count == 0) break;
         session.write(buffer[0..count]);
     }
 
-    var renderer: render.Renderer = .{
-        .scale = options.scale,
-        .invert = options.invert,
-    };
+    var renderer = render.Renderer.init(&fonts, options.invert);
     defer renderer.deinit(gpa);
     try renderer.update(gpa, &session.handle);
 
     var framebuffer = try render.FrameBuffer.init(gpa, options.width, options.height);
     defer framebuffer.deinit(gpa);
-    renderer.draw(&framebuffer);
+    try renderer.draw(gpa, &framebuffer);
     try ppm.write(io, gpa, options.output, &framebuffer);
 
-    try printFrameSummary(io, options.output, options.width, options.height, columns, rows);
+    try printFrameSummary(
+        io,
+        options.output,
+        options.width,
+        options.height,
+        grid.columns,
+        grid.rows,
+    );
 }
 
 fn printFrameSummary(
@@ -183,47 +225,15 @@ fn printFrameSummary(
     try std.Io.File.stdout().writeStreamingAll(io, message);
 }
 
-fn parseDemoOptions(arguments: []const [:0]const u8, options: *DemoOptions) !void {
+fn parseOptions(
+    arguments: []const [:0]const u8,
+    options: *RenderOptions,
+    allow_command: bool,
+) !void {
     var index: usize = 0;
     while (index < arguments.len) : (index += 1) {
         const argument = arguments[index];
-        if (std.mem.eql(u8, argument, "--width")) {
-            index += 1;
-            if (index >= arguments.len) return error.MissingOptionValue;
-            options.width = try std.fmt.parseInt(u32, arguments[index], 10);
-            continue;
-        }
-        if (std.mem.eql(u8, argument, "--height")) {
-            index += 1;
-            if (index >= arguments.len) return error.MissingOptionValue;
-            options.height = try std.fmt.parseInt(u32, arguments[index], 10);
-            continue;
-        }
-        if (std.mem.eql(u8, argument, "--scale")) {
-            index += 1;
-            if (index >= arguments.len) return error.MissingOptionValue;
-            options.scale = try std.fmt.parseInt(u32, arguments[index], 10);
-            continue;
-        }
-        if (std.mem.eql(u8, argument, "--out")) {
-            index += 1;
-            if (index >= arguments.len) return error.MissingOptionValue;
-            options.output = arguments[index];
-            continue;
-        }
-        if (std.mem.eql(u8, argument, "--invert")) {
-            options.invert = true;
-            continue;
-        }
-        return error.UnknownOption;
-    }
-}
-
-fn parseRunOptions(arguments: []const [:0]const u8, options: *RunOptions) !void {
-    var index: usize = 0;
-    while (index < arguments.len) : (index += 1) {
-        const argument = arguments[index];
-        if (std.mem.eql(u8, argument, "--command")) {
+        if (allow_command and std.mem.eql(u8, argument, "--command")) {
             index += 1;
             if (index >= arguments.len) return error.MissingOptionValue;
             options.command = arguments[index];
@@ -241,10 +251,25 @@ fn parseRunOptions(arguments: []const [:0]const u8, options: *RunOptions) !void 
             options.height = try std.fmt.parseInt(u32, arguments[index], 10);
             continue;
         }
-        if (std.mem.eql(u8, argument, "--scale")) {
+        if (std.mem.eql(u8, argument, "--landscape")) {
+            options.width = portrait_height;
+            options.height = portrait_width;
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--font-size")) {
             index += 1;
             if (index >= arguments.len) return error.MissingOptionValue;
-            options.scale = try std.fmt.parseInt(u32, arguments[index], 10);
+            const parsed = try std.fmt.parseInt(u32, arguments[index], 10);
+            if (parsed < truetype.pixel_height_min or parsed > truetype.pixel_height_max) {
+                return error.InvalidFontSize;
+            }
+            options.font_size = parsed;
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--font-dir")) {
+            index += 1;
+            if (index >= arguments.len) return error.MissingOptionValue;
+            options.font_directory = arguments[index];
             continue;
         }
         if (std.mem.eql(u8, argument, "--out")) {
@@ -253,10 +278,15 @@ fn parseRunOptions(arguments: []const [:0]const u8, options: *RunOptions) !void 
             options.output = arguments[index];
             continue;
         }
-        if (std.mem.eql(u8, argument, "--invert")) {
-            options.invert = true;
+        if (std.mem.eql(u8, argument, "--dark")) {
+            options.invert = false;
             continue;
         }
         return error.UnknownOption;
     }
+}
+
+test {
+    _ = truetype;
+    _ = render;
 }
