@@ -6,6 +6,10 @@ const truetype = @import("truetype.zig");
 const render = @import("render.zig");
 const ppm = @import("ppm.zig");
 const pty = @import("pty.zig");
+const inkview = @import("inkview.zig");
+const keyboard = @import("keyboard.zig");
+const menu = @import("menu.zig");
+const app = @import("app.zig");
 
 const portrait_width: u32 = 1072;
 const portrait_height: u32 = 1448;
@@ -26,11 +30,15 @@ pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(arena);
 
     if (arguments.len < 2) {
-        try printUsage(io);
+        try runInteractive(io, gpa, &.{});
         return;
     }
 
     const command = arguments[1];
+    if (std.mem.eql(u8, command, "app")) {
+        try runInteractive(io, gpa, arguments[2..]);
+        return;
+    }
     if (std.mem.eql(u8, command, "demo")) {
         try runDemo(io, gpa, arguments[2..]);
         return;
@@ -40,7 +48,16 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, command, "info")) {
-        try std.Io.File.stdout().writeStreamingAll(io, "pocketbootty (libghostty-vt + stb_truetype)\n");
+        try std.Io.File.stdout().writeStreamingAll(
+            io,
+            "pocketbootty (libghostty-vt + stb_truetype + InkView)\n",
+        );
+        return;
+    }
+    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or
+        std.mem.eql(u8, command, "help"))
+    {
+        try printUsage(io);
         return;
     }
     try printUsage(io);
@@ -49,19 +66,22 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\pocketbootty - a terminal for PocketBook PB 632
-        \\usage: pocketbootty <command> [options]
+        \\usage: pocketbootty [command] [options]
+        \\  app     launch the interactive PocketBook InkView terminal (default)
         \\  demo    render a scripted VT stream to a PPM file
         \\  run     run a command in a pty and render the final screen
         \\  info    print build information
         \\options:
         \\  --width <px>       frame width (default 1072)
         \\  --height <px>      frame height (default 1448)
-        \\  --landscape        swap width and height (1448x1072)
+        \\  --landscape        use landscape orientation (1448x1072)
         \\  --font-size <px>   TrueType pixel height (8..96, default 24)
         \\  --font-dir <path>  directory with LiberationMono-*.ttf
         \\  --dark             use dark background instead of e-ink light
+        \\  --keyboard <mode>  demo overlay: hidden, strip, or full
+        \\  --menu             show modal menu overlay in demo mode
         \\  --out <path>       output PPM path (default frame.ppm)
-        \\  --command <cmd>    shell command for run (default sh)
+        \\  --command <cmd>    shell command for run or app
         \\
     );
 }
@@ -69,11 +89,14 @@ fn printUsage(io: std.Io) !void {
 const RenderOptions = struct {
     width: u32 = portrait_width,
     height: u32 = portrait_height,
+    landscape: bool = false,
     font_size: u32 = truetype.pixel_height_default,
     font_directory: ?[]const u8 = null,
     invert: bool = true,
     output: []const u8 = "frame.ppm",
-    command: []const u8 = "sh",
+    command: ?[]const u8 = null,
+    keyboard_mode: keyboard.Mode = .hidden,
+    show_menu: bool = false,
 };
 
 fn loadFonts(
@@ -81,11 +104,12 @@ fn loadFonts(
     io: std.Io,
     gpa: std.mem.Allocator,
     options: *const RenderOptions,
+    pixel_height: u32,
 ) !void {
     if (options.font_directory) |directory_path| {
-        try fonts.initFromDirectory(io, gpa, directory_path, options.font_size);
+        try fonts.initFromDirectory(io, gpa, directory_path, pixel_height);
     } else {
-        try fonts.initDefault(io, gpa, options.font_size);
+        try fonts.initDefault(io, gpa, pixel_height);
     }
 }
 
@@ -109,15 +133,34 @@ fn computeGrid(
     };
 }
 
+fn runInteractive(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) !void {
+    var options = RenderOptions{};
+    try parseOptions(arguments, &options, true);
+    try app.runInteractive(io, gpa, .{
+        .command = options.command,
+        .font_size = options.font_size,
+        .font_directory = options.font_directory,
+        .invert = options.invert,
+        .landscape = options.landscape,
+    });
+}
+
 fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) !void {
     var options = RenderOptions{};
     try parseOptions(arguments, &options, false);
 
     var fonts: truetype.FontFamily = undefined;
-    try loadFonts(&fonts, io, gpa, &options);
+    try loadFonts(&fonts, io, gpa, &options, options.font_size);
     defer fonts.deinit(gpa);
 
-    const grid = try computeGrid(options.width, options.height, fonts.cell_width, fonts.cell_height);
+    var ui_fonts: truetype.FontFamily = undefined;
+    try loadFonts(&ui_fonts, io, gpa, &options, 22);
+    defer ui_fonts.deinit(gpa);
+
+    const kb: keyboard.Keyboard = .{ .mode = options.keyboard_mode };
+    const overlay_menu: menu.Menu = .{ .open = options.show_menu };
+    const term_height = kb.topY(options.height);
+    const grid = try computeGrid(options.width, term_height, fonts.cell_width, fonts.cell_height);
 
     var session: terminal.Terminal = undefined;
     try session.init(io, gpa, grid.columns, grid.rows);
@@ -131,6 +174,8 @@ fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) 
     var framebuffer = try render.FrameBuffer.init(gpa, options.width, options.height);
     defer framebuffer.deinit(gpa);
     try renderer.draw(gpa, &framebuffer);
+    try kb.draw(gpa, &framebuffer, &ui_fonts);
+    try overlay_menu.draw(gpa, &framebuffer, &ui_fonts);
     try ppm.write(io, gpa, options.output, &framebuffer);
 
     try printFrameSummary(
@@ -148,7 +193,7 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
     try parseOptions(arguments, &options, true);
 
     var fonts: truetype.FontFamily = undefined;
-    try loadFonts(&fonts, io, gpa, &options);
+    try loadFonts(&fonts, io, gpa, &options, options.font_size);
     defer fonts.deinit(gpa);
 
     const grid = try computeGrid(options.width, options.height, fonts.cell_width, fonts.cell_height);
@@ -157,7 +202,8 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
     try session.init(io, gpa, grid.columns, grid.rows);
     defer session.deinit(gpa);
 
-    var child = try pty.Pty.spawn(gpa, options.command, grid.columns, grid.rows);
+    const command_text = options.command orelse "sh";
+    var child = try pty.Pty.spawn(gpa, command_text, grid.columns, grid.rows);
     defer child.deinit();
 
     var buffer: [4096]u8 = undefined;
@@ -252,6 +298,7 @@ fn parseOptions(
             continue;
         }
         if (std.mem.eql(u8, argument, "--landscape")) {
+            options.landscape = true;
             options.width = portrait_height;
             options.height = portrait_width;
             continue;
@@ -272,6 +319,25 @@ fn parseOptions(
             options.font_directory = arguments[index];
             continue;
         }
+        if (std.mem.eql(u8, argument, "--keyboard")) {
+            index += 1;
+            if (index >= arguments.len) return error.MissingOptionValue;
+            const mode_name = arguments[index];
+            if (std.mem.eql(u8, mode_name, "hidden")) {
+                options.keyboard_mode = .hidden;
+            } else if (std.mem.eql(u8, mode_name, "strip")) {
+                options.keyboard_mode = .strip;
+            } else if (std.mem.eql(u8, mode_name, "full")) {
+                options.keyboard_mode = .full;
+            } else {
+                return error.InvalidKeyboardMode;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--menu")) {
+            options.show_menu = true;
+            continue;
+        }
         if (std.mem.eql(u8, argument, "--out")) {
             index += 1;
             if (index >= arguments.len) return error.MissingOptionValue;
@@ -289,4 +355,8 @@ fn parseOptions(
 test {
     _ = truetype;
     _ = render;
+    _ = terminal;
+    _ = inkview;
+    _ = keyboard;
+    _ = menu;
 }

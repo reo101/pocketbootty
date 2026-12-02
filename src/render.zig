@@ -193,7 +193,7 @@ fn blendShade(foreground: u8, background: u8, alpha: u8) u8 {
     return @intCast(@divFloor(fg * a + bg * (255 - a) + 127, 255));
 }
 
-fn fillRectangle(
+pub fn fillRectangle(
     framebuffer: *FrameBuffer,
     x: u32,
     y: u32,
@@ -211,6 +211,51 @@ fn fillRectangle(
             if (pixel_x >= framebuffer.width) break;
             framebuffer.setPixel(pixel_x, pixel_y, value);
         }
+    }
+}
+
+pub fn drawBorder(
+    framebuffer: *FrameBuffer,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    thickness: u32,
+    value: u8,
+) void {
+    if (width == 0 or height == 0 or thickness == 0) return;
+    fillRectangle(framebuffer, x, y, width, thickness, value);
+    fillRectangle(framebuffer, x, y + height -| thickness, width, thickness, value);
+    fillRectangle(framebuffer, x, y, thickness, height, value);
+    fillRectangle(framebuffer, x + width -| thickness, y, thickness, height, value);
+}
+
+pub fn drawText(
+    gpa: std.mem.Allocator,
+    framebuffer: *FrameBuffer,
+    fonts: *truetype.FontFamily,
+    origin_x: u32,
+    origin_y: u32,
+    text: []const u8,
+    fg_shade: u8,
+    bg_shade: u8,
+    style: truetype.Style,
+) !void {
+    var cursor_x: u32 = origin_x;
+    var index: usize = 0;
+    while (index < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
+        const end = @min(index + seq_len, text.len);
+        const codepoint: u21 = std.unicode.utf8Decode(text[index..end]) catch '?';
+        index = end;
+
+        const glyph = try fonts.glyph(gpa, codepoint, style);
+        const glyph_x: i32 = @as(i32, @intCast(cursor_x)) + glyph.x_offset;
+        const glyph_y: i32 = @as(i32, @intCast(origin_y)) +
+            fonts.baseline_offset + glyph.y_offset;
+        drawAlphaGlyph(framebuffer, glyph_x, glyph_y, glyph, fg_shade, bg_shade);
+        cursor_x += fonts.cell_width;
+        if (cursor_x >= framebuffer.width) break;
     }
 }
 

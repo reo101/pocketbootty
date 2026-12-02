@@ -16,17 +16,21 @@ pub const Pty = struct {
     reaped: bool = false,
     status: i32 = 0,
 
-    /// Start /bin/sh -lc COMMAND on a new pseudoterminal.
+    /// Start an interactive /bin/sh or `/bin/sh -lc COMMAND` on a new pseudoterminal.
     pub fn spawn(
         gpa: std.mem.Allocator,
-        command: []const u8,
+        command: ?[]const u8,
         columns: u16,
         rows: u16,
     ) !Pty {
         std.debug.assert(columns > 0);
         std.debug.assert(rows > 0);
-        const command_z = try gpa.printSentinel("{s}", .{command}, 0);
-        defer gpa.free(command_z);
+
+        const command_z: ?[:0]u8 = if (command) |cmd|
+            try gpa.printSentinel("{s}", .{cmd}, 0)
+        else
+            null;
+        defer if (command_z) |buf| gpa.free(buf);
 
         const shell = try gpa.printSentinel("{s}", .{"/bin/sh"}, 0);
         defer gpa.free(shell);
@@ -36,12 +40,13 @@ pub const Pty = struct {
 
         const path = try gpa.printSentinel(
             "{s}",
-            .{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"},
+            .{"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/mnt/ext1/bin"},
             0,
         );
         defer gpa.free(path);
 
-        const home = try gpa.printSentinel("{s}", .{"HOME=/root"}, 0);
+        const home_dir = resolveHomeDirectory();
+        const home = try gpa.printSentinel("HOME={s}", .{home_dir}, 0);
         defer gpa.free(home);
 
         // Open the master side. The slave side is created by the kernel.
@@ -98,6 +103,21 @@ pub const Pty = struct {
         };
     }
 
+    /// Update the pty window size and notify the foreground process group (SIGWINCH).
+    pub fn resize(self: *Pty, columns: u16, rows: u16) !void {
+        std.debug.assert(columns > 0);
+        std.debug.assert(rows > 0);
+        var window = std.posix.winsize{
+            .row = rows,
+            .col = columns,
+            .xpixel = 0,
+            .ypixel = 0,
+        };
+        try ioctlChecked(self.master, TIOCSWINSZ, @intFromPtr(&window));
+        self.columns = columns;
+        self.rows = rows;
+    }
+
     /// Read available bytes. Return 0 when no bytes are ready.
     pub fn read(self: *Pty, buffer: []u8) !usize {
         return std.posix.read(self.master, buffer) catch |err| switch (err) {
@@ -147,10 +167,30 @@ pub const Pty = struct {
     }
 };
 
+fn resolveHomeDirectory() []const u8 {
+    // Prefer /mnt/secure on PocketBook when present, otherwise /tmp.
+    const candidates = [_][:0]const u8{
+        "/mnt/secure",
+        "/mnt/ext1",
+        "/tmp",
+    };
+    for (candidates) |candidate| {
+        const fd = std.posix.openat(
+            std.posix.AT.FDCWD,
+            candidate,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
+            0,
+        ) catch continue;
+        closeChecked(fd);
+        return candidate;
+    }
+    return "/tmp";
+}
+
 fn childExec(
     slave: [:0]const u8,
     shell: [:0]const u8,
-    command: [:0]const u8,
+    command: ?[:0]const u8,
     term: [:0]const u8,
     path: [:0]const u8,
     home: [:0]const u8,
@@ -183,10 +223,16 @@ fn childExec(
         }
     }
 
-    var argv: [4]?[*:0]const u8 = .{ shell.ptr, "-lc", command.ptr, null };
     var envp: [4]?[*:0]const u8 = .{ term.ptr, path.ptr, home.ptr, null };
-    const result = linux.execve(shell.ptr, @ptrCast(&argv), @ptrCast(&envp));
-    std.log.err("execve failed: {d}", .{result});
+    if (command) |cmd| {
+        var argv: [4]?[*:0]const u8 = .{ shell.ptr, "-lc", cmd.ptr, null };
+        const result = linux.execve(shell.ptr, @ptrCast(&argv), @ptrCast(&envp));
+        std.log.err("execve failed: {d}", .{result});
+    } else {
+        var argv: [3]?[*:0]const u8 = .{ shell.ptr, "-l", null };
+        const result = linux.execve(shell.ptr, @ptrCast(&argv), @ptrCast(&envp));
+        std.log.err("execve failed: {d}", .{result});
+    }
     std.process.exit(127);
 }
 
