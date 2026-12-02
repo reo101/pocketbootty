@@ -7,12 +7,14 @@ const render = @import("render.zig");
 const pty = @import("pty.zig");
 const inkview = @import("inkview.zig");
 const keyboard = @import("keyboard.zig");
+const evdev = @import("evdev.zig");
 const menu = @import("menu.zig");
 
 const zoom_step_px: u32 = 4;
 const ui_font_size_px: u32 = 22;
 const full_refresh_interval: u32 = 25;
 const idle_poll_ms: i32 = 16;
+const evdev_rescan_interval: u32 = 100;
 pub const Options = struct {
     command: ?[]const u8 = null,
     font_size: u32 = truetype.pixel_height_default,
@@ -63,13 +65,18 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
     var renderer = render.Renderer.init(&term_fonts, options.invert);
     defer renderer.deinit(gpa);
 
+    var hw_keyboards = evdev.KeyboardManager.init();
+    defer hw_keyboards.deinit();
+
     var dirty = true;
     var pending_refresh: inkview.RefreshMode = .full;
     var partial_count: u32 = 0;
+    var rescan_ticks: u32 = 0;
     var active = true;
     var native_keyboard_open = false;
     var running = true;
     var read_buffer: [4096]u8 = undefined;
+    var key_buffer: [256]u8 = undefined;
 
     while (running) {
         // 1. Drain pty output without blocking.
@@ -88,6 +95,17 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
         if (try child.childExited()) {
             running = false;
             break;
+        }
+
+        // 1b. Drain external Bluetooth/USB evdev keyboard input.
+        const hw_bytes_len = hw_keyboards.readBytes(&key_buffer);
+        if (hw_bytes_len > 0) {
+            session.scrollBottom();
+            try child.write(io, key_buffer[0..hw_bytes_len]);
+            dirty = true;
+            if (pending_refresh != .full) {
+                pending_refresh = .fast;
+            }
         }
 
         // 2. Poll InkView events (holds up to ~20ms when idle).
@@ -385,13 +403,21 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
             iv.present(&framebuffer, pending_refresh);
             dirty = false;
             pending_refresh = .partial;
-        } else if (running and pty_reads == 0 and events_processed == 0) {
-            var poll_fds = [_]std.posix.pollfd{.{
+        } else if (running and pty_reads == 0 and events_processed == 0 and hw_bytes_len == 0) {
+            var poll_fds: [5]std.posix.pollfd = undefined;
+            poll_fds[0] = .{
                 .fd = child.master,
                 .events = std.posix.POLL.IN,
                 .revents = 0,
-            }};
-            _ = std.posix.poll(&poll_fds, idle_poll_ms) catch 0;
+            };
+            const kb_fd_count = hw_keyboards.collectPollFds(poll_fds[1..]);
+            _ = std.posix.poll(poll_fds[0 .. 1 + kb_fd_count], idle_poll_ms) catch 0;
+
+            rescan_ticks += 1;
+            if (rescan_ticks >= evdev_rescan_interval) {
+                rescan_ticks = 0;
+                hw_keyboards.rescan();
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ const ppm = @import("ppm.zig");
 const pty = @import("pty.zig");
 const inkview = @import("inkview.zig");
 const keyboard = @import("keyboard.zig");
+const evdev = @import("evdev.zig");
 const menu = @import("menu.zig");
 const app = @import("app.zig");
 
@@ -358,5 +359,6 @@ test {
     _ = terminal;
     _ = inkview;
     _ = keyboard;
+    _ = evdev;
     _ = menu;
 }
