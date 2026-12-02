@@ -19,6 +19,11 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
     });
     module.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+    module.addIncludePath(b.path("third_party"));
+    module.addCSourceFile(.{
+        .file = b.path("third_party/stb_truetype_impl.c"),
+        .flags = &.{"-std=c11"},
+    });
 
     const executable = b.addExecutable(.{
         .name = "pocketbootty",

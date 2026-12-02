@@ -1,8 +1,8 @@
-//! Draw a ghostty render state into a grayscale framebuffer.
+//! Draw a ghostty render state into a grayscale framebuffer using TrueType glyphs.
 
 const std = @import("std");
 const ghostty = @import("ghostty-vt");
-const font = @import("font.zig");
+const truetype = @import("truetype.zig");
 
 pub const FrameBuffer = struct {
     width: u32,
@@ -10,6 +10,9 @@ pub const FrameBuffer = struct {
     pixels: []u8,
 
     pub fn init(gpa: std.mem.Allocator, width: u32, height: u32) !FrameBuffer {
+        std.debug.assert(width > 0);
+        std.debug.assert(height > 0);
+
         const pixel_count = @as(usize, width) * @as(usize, height);
         const pixels = try gpa.alloc(u8, pixel_count);
         return .{ .width = width, .height = height, .pixels = pixels };
@@ -24,14 +27,31 @@ pub const FrameBuffer = struct {
     }
 
     pub fn setPixel(self: *FrameBuffer, x: u32, y: u32, value: u8) void {
+        std.debug.assert(x < self.width);
+        std.debug.assert(y < self.height);
         self.pixels[@as(usize, y) * @as(usize, self.width) + @as(usize, x)] = value;
+    }
+
+    pub fn getPixel(self: *const FrameBuffer, x: u32, y: u32) u8 {
+        std.debug.assert(x < self.width);
+        std.debug.assert(y < self.height);
+        return self.pixels[@as(usize, y) * @as(usize, self.width) + @as(usize, x)];
     }
 };
 
 pub const Renderer = struct {
     state: ghostty.RenderState = .empty,
-    scale: u32 = 3,
-    invert: bool = false,
+    fonts: *truetype.FontFamily,
+    // Invert dark default terminal colors to black-on-white for e-ink readability.
+    invert: bool = true,
+
+    pub fn init(fonts: *truetype.FontFamily, invert: bool) Renderer {
+        return .{
+            .state = .empty,
+            .fonts = fonts,
+            .invert = invert,
+        };
+    }
 
     pub fn update(
         self: *Renderer,
@@ -45,9 +65,16 @@ pub const Renderer = struct {
         self.state.deinit(gpa);
     }
 
-    pub fn draw(self: *Renderer, framebuffer: *FrameBuffer) void {
-        const cell_width = font.glyph_width * self.scale;
-        const cell_height = font.glyph_height * self.scale;
+    pub fn draw(
+        self: *Renderer,
+        gpa: std.mem.Allocator,
+        framebuffer: *FrameBuffer,
+    ) !void {
+        const cell_width = self.fonts.cell_width;
+        const cell_height = self.fonts.cell_height;
+        std.debug.assert(cell_width > 0);
+        std.debug.assert(cell_height > 0);
+
         framebuffer.clear(self.shade(self.state.colors.background));
 
         const range = self.state.rowDataRange();
@@ -59,9 +86,11 @@ pub const Renderer = struct {
             for (0..self.state.cols) |column| {
                 const cell = cells.get(column);
                 if (cell.raw.wide == .spacer_tail) continue;
+                const cell_span: u32 = if (cell.raw.wide == .wide) 2 else 1;
+                const draw_width = cell_width * cell_span;
                 const x = @as(u32, @intCast(column)) * cell_width;
                 const y = @as(u32, @intCast(viewport_y)) * cell_height;
-                self.drawCell(framebuffer, cell, x, y, cell_width, cell_height);
+                try self.drawCell(gpa, framebuffer, cell, x, y, draw_width, cell_height);
             }
         }
 
@@ -69,7 +98,16 @@ pub const Renderer = struct {
             if (self.state.cursor.viewport) |viewport| {
                 const x = @as(u32, @intCast(viewport.x)) * cell_width;
                 const y = @as(u32, @intCast(viewport.y)) * cell_height;
-                fillRectangle(framebuffer, x, y, cell_width, 2, 0);
+                const cursor_height: u32 = @max(2, cell_height / 10);
+                const cursor_y = y + cell_height -| cursor_height;
+                fillRectangle(
+                    framebuffer,
+                    x,
+                    cursor_y,
+                    cell_width,
+                    cursor_height,
+                    self.shade(self.state.colors.foreground),
+                );
             }
         }
 
@@ -78,13 +116,14 @@ pub const Renderer = struct {
 
     fn drawCell(
         self: *Renderer,
+        gpa: std.mem.Allocator,
         framebuffer: *FrameBuffer,
         cell: ghostty.RenderState.Cell,
         x: u32,
         y: u32,
         cell_width: u32,
         cell_height: u32,
-    ) void {
+    ) !void {
         var style = cell.style;
         if (!cell.raw.hasStyling()) {
             style = std.mem.zeroes(@TypeOf(style));
@@ -105,32 +144,36 @@ pub const Renderer = struct {
             foreground = background;
         }
 
-        fillRectangle(framebuffer, x, y, cell_width, cell_height, self.shade(background));
-
-        if (cell.raw.hasText()) {
-            drawGlyph(
-                framebuffer,
-                x,
-                y,
-                self.scale,
-                font.glyph(cell.raw.codepoint()),
-                self.shade(foreground),
-                style.flags.bold,
-            );
+        const bg_shade = self.shade(background);
+        var fg_shade = self.shade(foreground);
+        if (style.flags.faint) {
+            fg_shade = blendShade(fg_shade, bg_shade, 128);
         }
 
+        fillRectangle(framebuffer, x, y, cell_width, cell_height, bg_shade);
+
+        if (cell.raw.hasText()) {
+            const font_style = truetype.Style.fromFlags(style.flags.bold, style.flags.italic);
+            const glyph = try self.fonts.glyph(gpa, cell.raw.codepoint(), font_style);
+            const glyph_x: i32 = @as(i32, @intCast(x)) + glyph.x_offset;
+            const glyph_y: i32 = @as(i32, @intCast(y)) +
+                self.fonts.baseline_offset + glyph.y_offset;
+            drawAlphaGlyph(framebuffer, glyph_x, glyph_y, glyph, fg_shade, bg_shade);
+        }
+
+        const rule_thickness: u32 = @max(1, self.fonts.pixel_height / 16);
         if (style.flags.strikethrough) {
-            const strike_y = y + cell_height -| @divFloor(cell_height, 2);
-            fillRectangle(framebuffer, x, strike_y, cell_width, 1, self.shade(foreground));
+            const strike_y = y + @divFloor(cell_height, 2);
+            fillRectangle(framebuffer, x, strike_y, cell_width, rule_thickness, fg_shade);
         }
 
         if (style.flags.underline != .none) {
-            const underline_y = y + cell_height -| 1;
-            fillRectangle(framebuffer, x, underline_y, cell_width, 1, self.shade(foreground));
+            const underline_y = y + cell_height -| rule_thickness -| 1;
+            fillRectangle(framebuffer, x, underline_y, cell_width, rule_thickness, fg_shade);
         }
     }
 
-    fn shade(self: *Renderer, rgb: ghostty.color.RGB) u8 {
+    fn shade(self: *const Renderer, rgb: ghostty.color.RGB) u8 {
         const value = grayscale(rgb);
         return if (self.invert) 255 - value else value;
     }
@@ -141,6 +184,13 @@ fn grayscale(rgb: ghostty.color.RGB) u8 {
     const green: u32 = rgb.g;
     const blue: u32 = rgb.b;
     return @intCast(@divFloor(red * 299 + green * 587 + blue * 114, 1000));
+}
+
+fn blendShade(foreground: u8, background: u8, alpha: u8) u8 {
+    const fg: u32 = foreground;
+    const bg: u32 = background;
+    const a: u32 = alpha;
+    return @intCast(@divFloor(fg * a + bg * (255 - a) + 127, 255));
 }
 
 fn fillRectangle(
@@ -164,27 +214,37 @@ fn fillRectangle(
     }
 }
 
-fn drawGlyph(
+fn drawAlphaGlyph(
     framebuffer: *FrameBuffer,
-    x: u32,
-    y: u32,
-    scale: u32,
-    bitmap: [8]u8,
-    value: u8,
-    bold: bool,
+    origin_x: i32,
+    origin_y: i32,
+    glyph: *const truetype.Glyph,
+    fg_shade: u8,
+    bg_shade: u8,
 ) void {
-    const copies: u32 = if (bold) 2 else 1;
-    for (0..copies) |copy| {
-        const offset: u32 = @intCast(copy);
-        for (0..font.glyph_height) |row| {
-            const bits = bitmap[row];
-            for (0..font.glyph_width) |column| {
-                const mask = @as(u8, 1) << @as(u3, @intCast(column));
-                if ((bits & mask) == 0) continue;
-                const pixel_x = x + @as(u32, @intCast(column)) * scale + offset;
-                const pixel_y = y + @as(u32, @intCast(row)) * scale;
-                fillRectangle(framebuffer, pixel_x, pixel_y, scale, scale, value);
-            }
+    if (glyph.width == 0 or glyph.height == 0) return;
+
+    const fb_width: i32 = @intCast(framebuffer.width);
+    const fb_height: i32 = @intCast(framebuffer.height);
+
+    var row: u32 = 0;
+    while (row < glyph.height) : (row += 1) {
+        const pixel_y = origin_y + @as(i32, @intCast(row));
+        if (pixel_y < 0) continue;
+        if (pixel_y >= fb_height) break;
+
+        const row_offset: usize = @as(usize, row) * @as(usize, glyph.width);
+        var column: u32 = 0;
+        while (column < glyph.width) : (column += 1) {
+            const alpha = glyph.pixels[row_offset + @as(usize, column)];
+            if (alpha == 0) continue;
+
+            const pixel_x = origin_x + @as(i32, @intCast(column));
+            if (pixel_x < 0) continue;
+            if (pixel_x >= fb_width) break;
+
+            const blended = blendShade(fg_shade, bg_shade, alpha);
+            framebuffer.setPixel(@intCast(pixel_x), @intCast(pixel_y), blended);
         }
     }
 }
@@ -201,5 +261,11 @@ test "framebuffer writes and clears" {
     try std.testing.expectEqual(@as(u8, 7), framebuffer.pixels[0]);
 
     framebuffer.setPixel(1, 2, 9);
-    try std.testing.expectEqual(@as(u8, 9), framebuffer.pixels[2 * 4 + 1]);
+    try std.testing.expectEqual(@as(u8, 9), framebuffer.getPixel(1, 2));
+}
+
+test "blendShade interpolates endpoints" {
+    try std.testing.expectEqual(@as(u8, 255), blendShade(0, 255, 0));
+    try std.testing.expectEqual(@as(u8, 0), blendShade(0, 255, 255));
+    try std.testing.expectEqual(@as(u8, 128), blendShade(0, 255, 127));
 }
