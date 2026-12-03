@@ -56,7 +56,14 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
     );
 
     var session: terminal.Terminal = undefined;
-    try session.init(io, gpa, initial_grid.columns, initial_grid.rows);
+    try session.init(
+        io,
+        gpa,
+        initial_grid.columns,
+        initial_grid.rows,
+        term_fonts.cell_width,
+        term_fonts.cell_height,
+    );
     defer session.deinit(gpa);
 
     var child = try pty.Pty.spawn(gpa, options.command, initial_grid.columns, initial_grid.rows);
@@ -86,6 +93,11 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
             const count = try child.read(&read_buffer);
             if (count == 0) break;
             session.write(read_buffer[0..count]);
+            const replies = session.pendingReplies();
+            if (replies.len > 0) {
+                try child.write(io, replies);
+                session.clearReplies();
+            }
             dirty = true;
             if (pending_refresh != .full) {
                 pending_refresh = .partial;
@@ -331,6 +343,22 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
                         const action = kb.hitTest(screen_width, screen_height, point.x, point.y);
                         switch (action) {
                             .none => {
+                                const term_top_y = kb.topY(screen_height);
+                                if (point.x >= 0 and point.y >= 0 and
+                                    @as(u32, @intCast(point.y)) < term_top_y)
+                                {
+                                    const col: u16 = @intCast(@divFloor(
+                                        @as(u32, @intCast(point.x)),
+                                        term_fonts.cell_width,
+                                    ));
+                                    const row: u16 = @intCast(@divFloor(
+                                        @as(u32, @intCast(point.y)),
+                                        term_fonts.cell_height,
+                                    ));
+                                    if (renderer.hyperlinkAt(col, row)) |uri| {
+                                        openHyperlink(gpa, uri);
+                                    }
+                                }
                                 // Tapping the terminal area when keyboard is hidden restores the strip.
                                 if (kb.mode == .hidden) {
                                     kb.mode = .strip;
@@ -386,7 +414,7 @@ pub fn runInteractive(io: std.Io, gpa: std.mem.Allocator, options: Options) !voi
         // 3. Render and push to e-ink when dirty and in foreground.
         if (running and active and dirty and !native_keyboard_open) {
             try renderer.update(gpa, &session.handle);
-            try renderer.draw(gpa, &framebuffer);
+            try renderer.draw(gpa, &framebuffer, &session.handle);
             try kb.draw(gpa, &framebuffer, &ui_fonts);
             try overlay_menu.draw(gpa, &framebuffer, &ui_fonts);
 
@@ -489,4 +517,32 @@ fn resizeLayout(
         screen_height.* = new_height;
     }
     try resizeTerminalOnly(gpa, session, child, screen_width.*, screen_height.*, kb, fonts);
+}
+
+fn openHyperlink(gpa: std.mem.Allocator, uri: []const u8) void {
+    const is_http = std.mem.startsWith(u8, uri, "http://");
+    const is_https = std.mem.startsWith(u8, uri, "https://");
+    if (!is_http and !is_https) return;
+    if (uri.len > 2048) return;
+
+    const uri_z = gpa.printSentinel("{s}", .{uri}, 0) catch return;
+    defer gpa.free(uri_z);
+
+    const linux = std.os.linux;
+    const pid = linux.fork();
+    if (std.posix.errno(pid) != .SUCCESS) return;
+    if (pid == 0) {
+        // Double-fork so the browser process is reparented to init and leaves no zombie.
+        const grand = linux.fork();
+        if (std.posix.errno(grand) == .SUCCESS and grand == 0) {
+            const browser: [:0]const u8 = "/ebrmain/bin/browser.app";
+            var argv: [3]?[*:0]const u8 = .{ browser.ptr, uri_z.ptr, null };
+            var envp: [1]?[*:0]const u8 = .{null};
+            _ = linux.execve(browser.ptr, @ptrCast(&argv), @ptrCast(&envp));
+        }
+        std.process.exit(0);
+    }
+
+    var status: i32 = 0;
+    _ = linux.wait4(@intCast(pid), &status, 0, null);
 }

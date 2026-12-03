@@ -69,13 +69,17 @@ pub const Renderer = struct {
         self: *Renderer,
         gpa: std.mem.Allocator,
         framebuffer: *FrameBuffer,
+        term: *const ghostty.Terminal,
     ) !void {
         const cell_width = self.fonts.cell_width;
         const cell_height = self.fonts.cell_height;
         std.debug.assert(cell_width > 0);
         std.debug.assert(cell_height > 0);
 
-        framebuffer.clear(self.shade(self.state.colors.background));
+        const default_bg_shade = self.shade(self.state.colors.background);
+        framebuffer.clear(default_bg_shade);
+
+        self.drawImageLayer(framebuffer, term, .below_background);
 
         const range = self.state.rowDataRange();
         for (range.start..range.end) |row_index| {
@@ -90,9 +94,29 @@ pub const Renderer = struct {
                 const draw_width = cell_width * cell_span;
                 const x = @as(u32, @intCast(column)) * cell_width;
                 const y = @as(u32, @intCast(viewport_y)) * cell_height;
-                try self.drawCell(gpa, framebuffer, cell, x, y, draw_width, cell_height);
+                self.drawCellBackground(framebuffer, cell, x, y, draw_width, cell_height, default_bg_shade);
             }
         }
+
+        self.drawImageLayer(framebuffer, term, .below_text);
+
+        for (range.start..range.end) |row_index| {
+            const viewport_y = self.state.viewportY(row_index);
+            if (viewport_y < 0) continue;
+            const row = self.state.row_data.get(row_index);
+            var cells = row.cells;
+            for (0..self.state.cols) |column| {
+                const cell = cells.get(column);
+                if (cell.raw.wide == .spacer_tail) continue;
+                const cell_span: u32 = if (cell.raw.wide == .wide) 2 else 1;
+                const draw_width = cell_width * cell_span;
+                const x = @as(u32, @intCast(column)) * cell_width;
+                const y = @as(u32, @intCast(viewport_y)) * cell_height;
+                try self.drawCellForeground(gpa, framebuffer, cell, x, y, draw_width, cell_height);
+            }
+        }
+
+        self.drawImageLayer(framebuffer, term, .above_text);
 
         if (self.state.cursor.visible) {
             if (self.state.cursor.viewport) |viewport| {
@@ -114,23 +138,76 @@ pub const Renderer = struct {
         self.state.clean();
     }
 
-    fn drawCell(
-        self: *Renderer,
-        gpa: std.mem.Allocator,
+    /// Return the OSC 8 hyperlink URI at viewport cell `(column, row)`, or null.
+    /// The returned slice points into terminal page memory and is valid until the next write.
+    pub fn hyperlinkAt(self: *const Renderer, column: u16, row: u16) ?[]const u8 {
+        if (column >= self.state.cols or row >= self.state.rows) return null;
+        const vp_start = self.state.viewportStart();
+        const row_pins = self.state.row_data.items(.pin);
+        if (vp_start + row >= row_pins.len) return null;
+
+        const pin = row_pins[vp_start + row];
+        const link_page = pin.node.page();
+        const rac = link_page.getRowAndCell(column, pin.y);
+        if (!rac.cell.hyperlink) return null;
+
+        const link_id = link_page.lookupHyperlink(rac.cell) orelse return null;
+        const entry = link_page.hyperlink_set.get(link_page.memory, link_id);
+        return entry.uri.slice(link_page.memory);
+    }
+
+    fn drawImageLayer(
+        self: *const Renderer,
         framebuffer: *FrameBuffer,
+        term: *const ghostty.Terminal,
+        layer: ghostty.RenderState.ImageLayer,
+    ) void {
+        const cell_width: i32 = @intCast(self.fonts.cell_width);
+        const cell_height: i32 = @intCast(self.fonts.cell_height);
+        const storage = &term.screens.active.kitty_images;
+
+        var iter = self.state.imagePlacementIterator();
+        var count: u32 = 0;
+        const count_max: u32 = 512;
+        while (count < count_max) : (count += 1) {
+            const placement = iter.next() orelse break;
+            if (placement.layer != layer) continue;
+
+            const image = storage.imageById(placement.image_id) orelse continue;
+            const pixels = image.data.bytes() orelse continue;
+            if (image.width == 0 or image.height == 0) continue;
+            if (placement.width == 0 or placement.height == 0) continue;
+            if (placement.source_width == 0 or placement.source_height == 0) continue;
+
+            const dst_x = placement.x * cell_width + @as(i32, @intCast(placement.offset_x));
+            const dst_y = placement.y * cell_height + @as(i32, @intCast(placement.offset_y));
+            blitKittyImage(
+                framebuffer,
+                image,
+                pixels,
+                dst_x,
+                dst_y,
+                placement.width,
+                placement.height,
+                placement.source_x,
+                placement.source_y,
+                placement.source_width,
+                placement.source_height,
+            );
+        }
+    }
+
+    fn resolveCellColors(
+        self: *const Renderer,
         cell: ghostty.RenderState.Cell,
-        x: u32,
-        y: u32,
-        cell_width: u32,
-        cell_height: u32,
-    ) !void {
+    ) struct { style: ghostty.Style, fg_shade: u8, bg_shade: u8, has_explicit_bg: bool } {
         var style = cell.style;
         if (!cell.raw.hasStyling()) {
             style = std.mem.zeroes(@TypeOf(style));
         }
 
-        var background = style.bg(&cell.raw, &self.state.colors.palette) orelse
-            self.state.colors.background;
+        const explicit_bg = style.bg(&cell.raw, &self.state.colors.palette);
+        var background = explicit_bg orelse self.state.colors.background;
         var foreground = style.fg(.{
             .default = self.state.colors.foreground,
             .palette = &self.state.colors.palette,
@@ -150,7 +227,42 @@ pub const Renderer = struct {
             fg_shade = blendShade(fg_shade, bg_shade, 128);
         }
 
-        fillRectangle(framebuffer, x, y, cell_width, cell_height, bg_shade);
+        return .{
+            .style = style,
+            .fg_shade = fg_shade,
+            .bg_shade = bg_shade,
+            .has_explicit_bg = explicit_bg != null or style.flags.inverse,
+        };
+    }
+
+    fn drawCellBackground(
+        self: *const Renderer,
+        framebuffer: *FrameBuffer,
+        cell: ghostty.RenderState.Cell,
+        x: u32,
+        y: u32,
+        cell_width: u32,
+        cell_height: u32,
+        default_bg_shade: u8,
+    ) void {
+        const colors = self.resolveCellColors(cell);
+        if (colors.has_explicit_bg or colors.bg_shade != default_bg_shade) {
+            fillRectangle(framebuffer, x, y, cell_width, cell_height, colors.bg_shade);
+        }
+    }
+
+    fn drawCellForeground(
+        self: *Renderer,
+        gpa: std.mem.Allocator,
+        framebuffer: *FrameBuffer,
+        cell: ghostty.RenderState.Cell,
+        x: u32,
+        y: u32,
+        cell_width: u32,
+        cell_height: u32,
+    ) !void {
+        const colors = self.resolveCellColors(cell);
+        const style = colors.style;
 
         if (cell.raw.hasText()) {
             const font_style = truetype.Style.fromFlags(style.flags.bold, style.flags.italic);
@@ -158,18 +270,21 @@ pub const Renderer = struct {
             const glyph_x: i32 = @as(i32, @intCast(x)) + glyph.x_offset;
             const glyph_y: i32 = @as(i32, @intCast(y)) +
                 self.fonts.baseline_offset + glyph.y_offset;
-            drawAlphaGlyph(framebuffer, glyph_x, glyph_y, glyph, fg_shade, bg_shade);
+            drawAlphaGlyph(framebuffer, glyph_x, glyph_y, glyph, colors.fg_shade, colors.bg_shade);
         }
 
         const rule_thickness: u32 = @max(1, self.fonts.pixel_height / 16);
         if (style.flags.strikethrough) {
             const strike_y = y + @divFloor(cell_height, 2);
-            fillRectangle(framebuffer, x, strike_y, cell_width, rule_thickness, fg_shade);
+            fillRectangle(framebuffer, x, strike_y, cell_width, rule_thickness, colors.fg_shade);
         }
 
         if (style.flags.underline != .none) {
             const underline_y = y + cell_height -| rule_thickness -| 1;
-            fillRectangle(framebuffer, x, underline_y, cell_width, rule_thickness, fg_shade);
+            fillRectangle(framebuffer, x, underline_y, cell_width, rule_thickness, colors.fg_shade);
+        } else if (cell.raw.hyperlink) {
+            const underline_y = y + cell_height -| rule_thickness -| 1;
+            drawDottedLine(framebuffer, x, underline_y, cell_width, rule_thickness, colors.fg_shade);
         }
     }
 
@@ -294,6 +409,101 @@ fn drawAlphaGlyph(
     }
 }
 
+fn drawDottedLine(
+    framebuffer: *FrameBuffer,
+    x: u32,
+    y: u32,
+    width: u32,
+    thickness: u32,
+    value: u8,
+) void {
+    var col: u32 = 0;
+    while (col < width) : (col += 1) {
+        if ((col / 2) % 2 == 0) {
+            fillRectangle(framebuffer, x + col, y, 1, thickness, value);
+        }
+    }
+}
+
+fn blitKittyImage(
+    framebuffer: *FrameBuffer,
+    image: ghostty.kitty.graphics.Image,
+    pixels: []const u8,
+    dst_x: i32,
+    dst_y: i32,
+    dst_width: u32,
+    dst_height: u32,
+    src_x: u32,
+    src_y: u32,
+    src_width: u32,
+    src_height: u32,
+) void {
+    const bpp: usize = switch (image.format) {
+        .gray => 1,
+        .gray_alpha => 2,
+        .rgb => 3,
+        .rgba => 4,
+        .png => return,
+    };
+
+    const fb_width: i32 = @intCast(framebuffer.width);
+    const fb_height: i32 = @intCast(framebuffer.height);
+
+    var dy: u32 = 0;
+    while (dy < dst_height) : (dy += 1) {
+        const py = dst_y + @as(i32, @intCast(dy));
+        if (py < 0) continue;
+        if (py >= fb_height) break;
+
+        const sy = src_y + @as(u32, @intCast((@as(u64, dy) * @as(u64, src_height)) / dst_height));
+        if (sy >= image.height) continue;
+
+        var dx: u32 = 0;
+        while (dx < dst_width) : (dx += 1) {
+            const px = dst_x + @as(i32, @intCast(dx));
+            if (px < 0) continue;
+            if (px >= fb_width) break;
+
+            const sx = src_x + @as(u32, @intCast((@as(u64, dx) * @as(u64, src_width)) / dst_width));
+            if (sx >= image.width) continue;
+
+            const offset = (@as(usize, sy) * @as(usize, image.width) + @as(usize, sx)) * bpp;
+            if (offset + bpp > pixels.len) continue;
+
+            const sample = sampleKittyPixel(image.format, pixels[offset .. offset + bpp]);
+            if (sample.alpha == 0) continue;
+
+            const ux: u32 = @intCast(px);
+            const uy: u32 = @intCast(py);
+            if (sample.alpha == 255) {
+                framebuffer.setPixel(ux, uy, sample.luma);
+            } else {
+                const bg = framebuffer.getPixel(ux, uy);
+                framebuffer.setPixel(ux, uy, blendShade(sample.luma, bg, sample.alpha));
+            }
+        }
+    }
+}
+
+fn sampleKittyPixel(
+    format: @FieldType(ghostty.kitty.graphics.Image, "format"),
+    pixel: []const u8,
+) struct { luma: u8, alpha: u8 } {
+    return switch (format) {
+        .gray => .{ .luma = pixel[0], .alpha = 255 },
+        .gray_alpha => .{ .luma = pixel[0], .alpha = pixel[1] },
+        .rgb => .{
+            .luma = grayscale(.{ .r = pixel[0], .g = pixel[1], .b = pixel[2] }),
+            .alpha = 255,
+        },
+        .rgba => .{
+            .luma = grayscale(.{ .r = pixel[0], .g = pixel[1], .b = pixel[2] }),
+            .alpha = pixel[3],
+        },
+        .png => .{ .luma = 0, .alpha = 0 },
+    };
+}
+
 test "framebuffer writes and clears" {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -313,4 +523,40 @@ test "blendShade interpolates endpoints" {
     try std.testing.expectEqual(@as(u8, 255), blendShade(0, 255, 0));
     try std.testing.expectEqual(@as(u8, 0), blendShade(0, 255, 255));
     try std.testing.expectEqual(@as(u8, 128), blendShade(0, 255, 127));
+}
+
+test "renderer resolves OSC 8 hyperlinks and blits Kitty graphics" {
+    const terminal = @import("terminal.zig");
+
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer std.debug.assert(gpa.deinit() == 0);
+    const allocator = gpa.allocator();
+
+    var fonts: truetype.FontFamily = undefined;
+    try fonts.initDefault(std.testing.io, allocator, 24);
+    defer fonts.deinit(allocator);
+
+    var term: terminal.Terminal = undefined;
+    try term.init(std.testing.io, allocator, 40, 10, fonts.cell_width, fonts.cell_height);
+    defer term.deinit(allocator);
+
+    // Emit an OSC 8 hyperlink on row 0, cols 0..3.
+    term.write("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\r\n");
+    // Emit a 1x1 black RGB Kitty image at row 1, col 0.
+    term.write("\x1b_Ga=T,t=d,f=24,i=9,s=1,v=1,c=2,r=1;AAAA\x1b\\");
+
+    var renderer = Renderer.init(&fonts, true);
+    defer renderer.deinit(allocator);
+    try renderer.update(allocator, &term.handle);
+
+    const uri = renderer.hyperlinkAt(1, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("https://example.com", uri);
+    try std.testing.expectEqual(@as(?[]const u8, null), renderer.hyperlinkAt(10, 0));
+
+    var fb = try FrameBuffer.init(allocator, 40 * fonts.cell_width, 10 * fonts.cell_height);
+    defer fb.deinit(allocator);
+    try renderer.draw(allocator, &fb, &term.handle);
+
+    // Row 1, col 0 should have the black image pixel (luma 0).
+    try std.testing.expectEqual(@as(u8, 0), fb.getPixel(0, fonts.cell_height));
 }
