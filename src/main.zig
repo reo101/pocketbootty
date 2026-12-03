@@ -9,6 +9,7 @@ const pty = @import("pty.zig");
 const inkview = @import("inkview.zig");
 const keyboard = @import("keyboard.zig");
 const evdev = @import("evdev.zig");
+const png = @import("png.zig");
 const menu = @import("menu.zig");
 const app = @import("app.zig");
 
@@ -22,7 +23,8 @@ const demo_script =
     "│ PocketBook PB 632 · TrueType  │\r\n" ++
     "└───────────────────────────────┘\r\n" ++
     "The quick brown fox jumps over the lazy dog.\r\n" ++
-    "0123456789  ~`!@#$%^&*()_+-=[]{}|;:'\",.<>?/\r\n";
+    "0123456789  ~`!@#$%^&*()_+-=[]{}|;:'\",.<>?/\r\n" ++
+    "Link: \x1b]8;;https://ghostty.org\x1b\\ghostty.org\x1b]8;;\x1b\\\r\n";
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -164,7 +166,7 @@ fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) 
     const grid = try computeGrid(options.width, term_height, fonts.cell_width, fonts.cell_height);
 
     var session: terminal.Terminal = undefined;
-    try session.init(io, gpa, grid.columns, grid.rows);
+    try session.init(io, gpa, grid.columns, grid.rows, fonts.cell_width, fonts.cell_height);
     defer session.deinit(gpa);
     session.write(demo_script);
 
@@ -174,7 +176,7 @@ fn runDemo(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u8) 
 
     var framebuffer = try render.FrameBuffer.init(gpa, options.width, options.height);
     defer framebuffer.deinit(gpa);
-    try renderer.draw(gpa, &framebuffer);
+    try renderer.draw(gpa, &framebuffer, &session.handle);
     try kb.draw(gpa, &framebuffer, &ui_fonts);
     try overlay_menu.draw(gpa, &framebuffer, &ui_fonts);
     try ppm.write(io, gpa, options.output, &framebuffer);
@@ -200,7 +202,7 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
     const grid = try computeGrid(options.width, options.height, fonts.cell_width, fonts.cell_height);
 
     var session: terminal.Terminal = undefined;
-    try session.init(io, gpa, grid.columns, grid.rows);
+    try session.init(io, gpa, grid.columns, grid.rows, fonts.cell_width, fonts.cell_height);
     defer session.deinit(gpa);
 
     const command_text = options.command orelse "sh";
@@ -221,6 +223,11 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
             const count = try child.read(&buffer);
             if (count > 0) {
                 session.write(buffer[0..count]);
+                const replies = session.pendingReplies();
+                if (replies.len > 0) {
+                    try child.write(io, replies);
+                    session.clearReplies();
+                }
             }
         }
         const exited = try child.childExited();
@@ -242,7 +249,7 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, arguments: []const [:0]const u
 
     var framebuffer = try render.FrameBuffer.init(gpa, options.width, options.height);
     defer framebuffer.deinit(gpa);
-    try renderer.draw(gpa, &framebuffer);
+    try renderer.draw(gpa, &framebuffer, &session.handle);
     try ppm.write(io, gpa, options.output, &framebuffer);
 
     try printFrameSummary(
@@ -360,5 +367,6 @@ test {
     _ = inkview;
     _ = keyboard;
     _ = evdev;
+    _ = png;
     _ = menu;
 }
